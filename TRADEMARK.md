@@ -14,8 +14,9 @@ project's names or artwork. This policy says what you may do with them.
 - The Hachi dog logo and character, as a brand: the artwork in
   `docs/assets/`, `docs/hachi.png` and the app bundle.
 
-The copyright in these files is covered by Apache-2.0 like the rest of the
-repository, so you may copy and modify them as the license says (this includes the
+Whatever copyright the maintainers hold in these files (see the provenance
+note in `docs/assets/README.md`) is licensed under Apache-2.0 like the rest of
+the repository, so you may copy and modify them as the license says (this includes the
 drawing code in `main.swift`), and a fork may keep the image files and the
 NOTICE file in its source tree. What this policy limits is using the
 name or logo as the **identity** of your own product: its name, app icon,
