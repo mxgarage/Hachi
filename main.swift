@@ -154,6 +154,9 @@ func egressRecord(from result: Result, at now: Date) -> [String: Any] {
         if seen != nil && wanted != nil { successes += 1 }
     }
     if !result.entryRan { checks = 0; successes = 0; observed = []; expected = [] }
+    // The entry failed for some other reason (route, TLS, DNS...) while the addresses agree: that is not a confirmed
+    // exit, so never let it read ok. An address mismatch under a failed precheck still shows as attention.
+    if result.status != "passed" && observed.count == 1 && observed == expected { successes = 0 }
     let f = ISO8601DateFormatter(); f.timeZone = TimeZone(identifier: "UTC")!
     var record: [String: Any] = ["checked_at": f.string(from: now), "checks": checks, "successes": successes]
     // Several different addresses (or expectations) in one precheck are not one answer: leave the field out → unverified.

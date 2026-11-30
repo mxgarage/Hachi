@@ -99,6 +99,7 @@ def record_cases():
         ('all-match', 'passed', [line('a', '203.0.113.10'), line('b', '203.0.113.99')], 'ok', 0),
         ('other-exit', 'blocked', [line('a', '198.51.100.7'), line('b', '198.51.100.7')], 'attention', 1),
         ('two-exits', 'blocked', [line('a', '203.0.113.10'), line('b', '198.51.100.7')], 'unverified', 2),
+        ('blocked-but-ip-matches', 'blocked', [line('a', '203.0.113.10')], 'unverified', 2),
         ('lookup-failed', 'blocked', [line('a', '203.0.113.10'), line('b', 'unknown')], 'unverified', 2),
         ('bad-fourth-octet', 'passed', [line('a', '203.0.113.999')], 'unverified', 2),
         ('bad-fourth-octet-text', 'passed', [line('a', '203.0.113.invalid')], 'unverified', 2),
@@ -133,7 +134,8 @@ def record_cases():
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'record.json')}
         def record(provider, ip):
-            subprocess.run([str(APP), '--lab-record', 'blocked', str(now - 60), provider], input=line('a', ip),
+            result = 'passed' if ip == '203.0.113.10' else 'blocked'
+            subprocess.run([str(APP), '--lab-record', result, str(now - 60), provider], input=line('a', ip),
                            capture_output=True, text=True, timeout=10, env=env, check=True)
         def overall():
             r = subprocess.run([str(APP), 'status', '--json'], capture_output=True, text=True, timeout=10, env=env)
