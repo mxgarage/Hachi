@@ -126,6 +126,11 @@ def record_cases():
             out = json.loads(r.stdout)
             assert (r.returncode, out['status']) == (code, expected), (name, r.returncode, out, raw)
             assert out['providers'] == {'claude': expected}, (name, out)
+    # the hook refuses to run without an explicit record path, so it can never write the user's real record
+    env = {k: v for k, v in os.environ.items() if k != 'HACHI_STATUS_RECORD'}
+    w = subprocess.run([str(APP), '--lab-record', 'passed', str(now), 'claude'], input=line('a', '203.0.113.10'),
+                       capture_output=True, text=True, timeout=10, env=env)
+    assert w.returncode == 2, w
     # an old record turns stale
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'record.json')}

@@ -624,6 +624,8 @@ if !args.isEmpty {
     if args == ["--help"] || args == ["status", "--help"] || args == ["status"] { print(statusHelp); exit(args == ["status"] ? 2 : 0) }
     if args.count == 4, args[0] == "--lab-record", ["passed", "blocked", "not-run"].contains(args[1]),
        let seconds = Double(args[2]), ["claude", "codex"].contains(args[3]) {
+        // Only into an explicitly named file: the hook must never write the user's real record.
+        guard ProcessInfo.processInfo.environment["HACHI_STATUS_RECORD"] != nil else { exit(2) }
         // Test hook: synthetic precheck output on stdin → the record file a real check would write.
         let evidence = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
         saveEgressRecord(Result(provider: args[3], status: args[1] == "passed" ? "passed" : "blocked", evidence: evidence,
