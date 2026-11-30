@@ -59,10 +59,10 @@ func addressPrefix(_ raw: String?) -> String? {
     }
     var parts = text.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
     guard parts.count == 3 || parts.count == 4 else { return nil }
-    parts = Array(parts.prefix(3))
+    // Validate every segment that is present (including a fourth one) before cutting to three.
     let nums = parts.map { $0.count <= 3 && $0.allSatisfy { $0.isASCII && $0.isNumber } ? Int($0) : nil }
     guard nums.allSatisfy({ $0 != nil && $0! <= 255 }) else { return nil }
-    return nums.map { String($0!) }.joined(separator: ".")
+    return nums.prefix(3).map { String($0!) }.joined(separator: ".")
 }
 
 /// Pure evaluation: "cannot confirm" wins, so `ok` is only returned when every input is present, valid, fresh,
@@ -136,7 +136,7 @@ func outputField(_ name: String, in line: Substring) -> String? {
 }
 
 /// Turn one precheck's output into the record `status --json` reads. Only prefixes are stored, never full addresses.
-/// Each output line with an `IP=` field is one check; it succeeds when that field is a valid address. Hachi compares
+/// Each output line with an `IP=` field is one check; it succeeds when that field and its `expected=` are valid addresses. Hachi compares
 /// the address with `expected=` itself, so a mismatch shows as `attention`, not as a failed check. Output without
 /// these fields (the real entry's format is not in this repo) gives checks = 0, which never evaluates to `ok`.
 func egressRecord(from result: Result, at now: Date) -> [String: Any] {
@@ -146,8 +146,12 @@ func egressRecord(from result: Result, at now: Date) -> [String: Any] {
     for line in result.evidence.split(separator: "\n") {
         guard let ip = outputField("IP", in: line) else { continue }
         checks += 1
-        if let prefix = addressPrefix(ip) { successes += 1; observed.insert(prefix) }
-        if let prefix = addressPrefix(outputField("expected", in: line)) { expected.insert(prefix) }
+        // A check only counts when both its observed and its expected address are valid: one good line must not
+        // supply the expectation for another.
+        let seen = addressPrefix(ip), wanted = addressPrefix(outputField("expected", in: line))
+        if let seen = seen { observed.insert(seen) }
+        if let wanted = wanted { expected.insert(wanted) }
+        if seen != nil && wanted != nil { successes += 1 }
     }
     if !result.entryRan { checks = 0; successes = 0; observed = []; expected = [] }
     let f = ISO8601DateFormatter(); f.timeZone = TimeZone(identifier: "UTC")!
