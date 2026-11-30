@@ -104,7 +104,7 @@ def record_cases():
     for name, result, lines, expected, code in cases:
         with tempfile.TemporaryDirectory() as d:
             env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'sub/record.json')}
-            w = subprocess.run([str(APP), '--lab-record', result, str(now - 60)], input='\n'.join(lines),
+            w = subprocess.run([str(APP), '--lab-record', result, str(now - 60), 'claude'], input='\n'.join(lines),
                                capture_output=True, text=True, timeout=10, env=env)
             assert w.returncode == 0, (name, w)
             raw = (Path(d) / 'sub/record.json').read_text()
@@ -113,14 +113,30 @@ def record_cases():
             r = subprocess.run([str(APP), 'status', '--json'], capture_output=True, text=True, timeout=10, env=env)
             out = json.loads(r.stdout)
             assert (r.returncode, out['status']) == (code, expected), (name, r.returncode, out, raw)
+            assert out['providers'] == {'claude': expected}, (name, out)
     # an old record turns stale
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'record.json')}
-        subprocess.run([str(APP), '--lab-record', 'passed', str(now - 3 * 86400)], input=line('a', '203.0.113.10'),
+        subprocess.run([str(APP), '--lab-record', 'passed', str(now - 3 * 86400), 'claude'], input=line('a', '203.0.113.10'),
                        capture_output=True, text=True, timeout=10, env=env, check=True)
         r = subprocess.run([str(APP), 'status', '--json'], capture_output=True, text=True, timeout=10, env=env)
         assert (r.returncode, json.loads(r.stdout)['status']) == (2, 'stale'), r.stdout
-    print(f'PASS: precheck writes the status record, {len(cases) + 1} cases; only address prefixes stored on disk')
+    # one provider's check never hides another's: claude attention, then codex ok → still attention
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'record.json')}
+        def record(provider, ip):
+            subprocess.run([str(APP), '--lab-record', 'blocked', str(now - 60), provider], input=line('a', ip),
+                           capture_output=True, text=True, timeout=10, env=env, check=True)
+        def overall():
+            r = subprocess.run([str(APP), 'status', '--json'], capture_output=True, text=True, timeout=10, env=env)
+            return r.returncode, json.loads(r.stdout)
+        record('claude', '198.51.100.7'); record('codex', '203.0.113.10')
+        rc, out = overall()
+        assert (rc, out['status'], out['providers']) == (1, 'attention', {'claude': 'attention', 'codex': 'ok'}), out
+        record('claude', '203.0.113.10')
+        rc, out = overall()
+        assert (rc, out['status'], out['providers']) == (0, 'ok', {'claude': 'ok', 'codex': 'ok'}), out
+    print(f'PASS: precheck writes the status record, {len(cases) + 3} cases; providers kept apart; only address prefixes stored on disk')
 
 def main():
     with ThreadingHTTPServer(('127.0.0.1', 0), Observer) as observer:

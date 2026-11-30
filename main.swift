@@ -63,7 +63,29 @@ func addressPrefix(_ raw: String?) -> String? {
 
 /// Pure evaluation: "cannot confirm" wins, so `ok` is only returned when every input is present, valid, fresh,
 /// stable (every check succeeded) and the observed prefix equals the recorded one.
+/// The record file keeps one entry per provider (`{"providers": {"claude": {...}, "codex": {...}}}`), so checking one
+/// provider never overwrites another's result. Overall status is the most urgent one: attention, then cannot confirm
+/// (unverified, stale, setup_incomplete), then ok, so `ok` needs every recorded provider to be ok.
+/// A flat single record (no `providers` key) is still read as one entry.
+let statusRank = ["attention": 0, "unverified": 1, "stale": 2, "setup_incomplete": 3, "ok": 4]
+
 func egressStatus(record data: Data?, now: Date) -> (json: [String: Any], code: Int32) {
+    guard let data = data, let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let providers = top["providers"] as? [String: Any] else { return egressStatusOne(record: data, now: now) }
+    var picked: (json: [String: Any], code: Int32)?
+    var each: [String: String] = [:]
+    for (name, entry) in providers.sorted(by: { $0.key < $1.key }) {
+        let r = egressStatusOne(record: try? JSONSerialization.data(withJSONObject: entry), now: now)
+        let status = r.json["status"] as! String
+        each[name] = status
+        if picked == nil || statusRank[status]! < statusRank[picked!.json["status"] as! String]! { picked = r }
+    }
+    var result = picked ?? egressStatusOne(record: nil, now: now)
+    result.json["providers"] = each
+    return result
+}
+
+func egressStatusOne(record data: Data?, now: Date) -> (json: [String: Any], code: Int32) {
     var status = "unverified"
     var checkedAt: Date?
     var checks: Int?, successes: Int?
@@ -135,7 +157,11 @@ func egressRecord(from result: Result, at now: Date) -> [String: Any] {
 /// Best effort: a failed write leaves the previous record, which turns `stale` after a day.
 func saveEgressRecord(_ result: Result, at now: Date = Date()) {
     let url = statusRecordURL()
-    guard let data = try? JSONSerialization.data(withJSONObject: egressRecord(from: result, at: now), options: [.sortedKeys])
+    // Keep the other providers' entries; a flat or unreadable old file is replaced.
+    let old = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    var providers = old?["providers"] as? [String: Any] ?? [:]
+    providers[result.provider] = egressRecord(from: result, at: now)
+    guard let data = try? JSONSerialization.data(withJSONObject: ["providers": providers], options: [.sortedKeys])
     else { return }
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try? data.write(to: url, options: .atomic)
@@ -574,11 +600,11 @@ let args = Array(CommandLine.arguments.dropFirst())
 if !args.isEmpty {
     if args == ["status", "--json"] { runStatus() }
     if args == ["--help"] || args == ["status", "--help"] || args == ["status"] { print(statusHelp); exit(args == ["status"] ? 2 : 0) }
-    if args.count == 3, args[0] == "--lab-record", ["passed", "blocked", "not-run"].contains(args[1]),
-       let seconds = Double(args[2]) {
+    if args.count == 4, args[0] == "--lab-record", ["passed", "blocked", "not-run"].contains(args[1]),
+       let seconds = Double(args[2]), ["claude", "codex"].contains(args[3]) {
         // Test hook: synthetic precheck output on stdin → the record file a real check would write.
         let evidence = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
-        saveEgressRecord(Result(provider: "lab", status: args[1] == "passed" ? "passed" : "blocked", evidence: evidence,
+        saveEgressRecord(Result(provider: args[3], status: args[1] == "passed" ? "passed" : "blocked", evidence: evidence,
                                 entryRan: args[1] != "not-run"), at: Date(timeIntervalSince1970: seconds))
         exit(0)
     }
