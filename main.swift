@@ -79,6 +79,8 @@ func egressStatus(record data: Data?, now: Date) -> (json: [String: Any], code: 
             else if observed == nil || checks == nil || checks == 0 || checkedAt == nil
                         || checkedAt!.timeIntervalSince(now) > statusClockSkew || successes != checks { status = "unverified" }
             else if now.timeIntervalSince(checkedAt!) > statusStaleAfter { status = "stale" }
+            // IPv4 vs IPv6 cannot be compared (same rule as the probe's family_differs): cannot confirm, not "attention".
+            else if observed!.contains(":") != recorded!.contains(":") { status = "unverified" }
             else { status = observed == recorded ? "ok" : "attention" }
         }
     } else { status = "setup_incomplete" }
@@ -93,11 +95,54 @@ func egressStatus(record data: Data?, now: Date) -> (json: [String: Any], code: 
     return (json, status == "ok" ? 0 : status == "attention" ? 1 : 2)
 }
 
+func statusRecordURL() -> URL {
+    ProcessInfo.processInfo.environment["HACHI_STATUS_RECORD"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Hachi/egress-record.json")
+}
+
+/// Value of `name=` in one line of precheck output (fields are separated by spaces or semicolons).
+func outputField(_ name: String, in line: Substring) -> String? {
+    for token in line.split(whereSeparator: { $0 == " " || $0 == ";" || $0 == "\t" }) where token.hasPrefix(name + "=") {
+        return String(token.dropFirst(name.count + 1))
+    }
+    return nil
+}
+
+/// Turn one precheck's output into the record `status --json` reads. Only prefixes are stored, never full addresses.
+/// Each output line with an `IP=` field is one check; it succeeds when that field is a valid address. Hachi compares
+/// the address with `expected=` itself, so a mismatch shows as `attention`, not as a failed check. Output without
+/// these fields (the real entry's format is not in this repo) gives checks = 0, which never evaluates to `ok`.
+func egressRecord(from result: Result, at now: Date) -> [String: Any] {
+    var checks = 0
+    var observed = Set<String>(), expected = Set<String>()
+    var successes = 0
+    for line in result.evidence.split(separator: "\n") {
+        guard let ip = outputField("IP", in: line) else { continue }
+        checks += 1
+        if let prefix = addressPrefix(ip) { successes += 1; observed.insert(prefix) }
+        if let prefix = addressPrefix(outputField("expected", in: line)) { expected.insert(prefix) }
+    }
+    if !result.entryRan { checks = 0; successes = 0; observed = []; expected = [] }
+    let f = ISO8601DateFormatter(); f.timeZone = TimeZone(identifier: "UTC")!
+    var record: [String: Any] = ["checked_at": f.string(from: now), "checks": checks, "successes": successes]
+    // Several different addresses (or expectations) in one precheck are not one answer: leave the field out → unverified.
+    if observed.count == 1 { record["observed_ip"] = observed.first! }
+    if expected.count == 1 { record["recorded_prefix"] = expected.first! }
+    return record
+}
+
+/// Best effort: a failed write leaves the previous record, which turns `stale` after a day.
+func saveEgressRecord(_ result: Result, at now: Date = Date()) {
+    let url = statusRecordURL()
+    guard let data = try? JSONSerialization.data(withJSONObject: egressRecord(from: result, at: now), options: [.sortedKeys])
+    else { return }
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? data.write(to: url, options: .atomic)
+}
+
 func runStatus() -> Never {
-    let env = ProcessInfo.processInfo.environment["HACHI_STATUS_RECORD"]
-    let url = env.map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Hachi/egress-record.json")
-    let (json, code) = egressStatus(record: try? Data(contentsOf: url), now: Date())
+    let (json, code) = egressStatus(record: try? Data(contentsOf: statusRecordURL()), now: Date())
     let out = (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data("{}".utf8)
     print(String(decoding: out, as: UTF8.self)); exit(code)
 }
@@ -515,6 +560,7 @@ final class MenuAgent: NSObject, NSApplicationDelegate {
         item.button?.toolTip = setChecking(sender, true)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = check(provider)
+            saveEgressRecord(result)
             DispatchQueue.main.async {
                 self.item.button?.toolTip = setChecking(sender, false)
                 NSApp.activate(ignoringOtherApps: true)
@@ -528,6 +574,14 @@ let args = Array(CommandLine.arguments.dropFirst())
 if !args.isEmpty {
     if args == ["status", "--json"] { runStatus() }
     if args == ["--help"] || args == ["status", "--help"] || args == ["status"] { print(statusHelp); exit(args == ["status"] ? 2 : 0) }
+    if args.count == 3, args[0] == "--lab-record", ["passed", "blocked", "not-run"].contains(args[1]),
+       let seconds = Double(args[2]) {
+        // Test hook: synthetic precheck output on stdin → the record file a real check would write.
+        let evidence = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+        saveEgressRecord(Result(provider: "lab", status: args[1] == "passed" ? "passed" : "blocked", evidence: evidence,
+                                entryRan: args[1] != "not-run"), at: Date(timeIntervalSince1970: seconds))
+        exit(0)
+    }
     if args.count == 3, args[0] == "--lab-probe" {
         guard let status = labProbe(args[1], expected: args[2]) else { exit(2) }
         let data = try JSONEncoder().encode(["status": status, "mode": "synthetic_probe_only"])
@@ -548,7 +602,7 @@ if !args.isEmpty {
         try renderUI(into: URL(fileURLWithPath: args[1])); exit(0)
     }
     guard args.count == 2, args[0] == "--check", ["claude", "codex"].contains(args[1]) else { exit(2) }
-    let result = check(args[1]); let data = try JSONEncoder().encode(result)
+    let result = check(args[1]); saveEgressRecord(result); let data = try JSONEncoder().encode(result)
     print(String(decoding: data, as: UTF8.self)); exit(0)
 }
 let app = NSApplication.shared

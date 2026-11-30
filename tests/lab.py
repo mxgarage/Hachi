@@ -52,7 +52,7 @@ def status_cases():
         ('ok', good, None, 'ok', 0),
         ('ok-ipv6', with_(observed_ip='2001:db8:1:2:3:4:5:6', recorded_prefix='2001:db8:1::/48'), None, 'ok', 0),
         ('attention', with_(observed_ip='198.51.100.7'), None, 'attention', 1),
-        ('attention-family', with_(observed_ip='2001:db8:1::1'), None, 'attention', 1),
+        ('family-differs', with_(observed_ip='2001:db8:1::1'), None, 'unverified', 2),
         ('stale', with_(checked_at=iso(now - timedelta(days=3))), None, 'stale', 2),
         ('no-file', None, None, 'setup_incomplete', 2),
         ('empty-record', {}, None, 'setup_incomplete', 2),
@@ -85,6 +85,42 @@ def status_cases():
     h = subprocess.run([str(APP), 'status', '--help'], capture_output=True, text=True, timeout=10)
     assert h.returncode == 0 and '只读，不修改任何设置' in h.stdout, h
     print(f'PASS: status --json, {len(cases)} cases covering every status; addresses truncated to the first three segments; --help says read-only')
+    record_cases()
+
+def record_cases():
+    """A precheck writes the record that `status --json` reads (via the --lab-record hook, same code as a real check)."""
+    line = lambda host, ip, exp='203.0.113.10': f'{host}: PASS; IP={ip}; expected={exp}; trace=200 TLS=0; observed_route=x'
+    cases = [
+        ('all-match', 'passed', [line('a', '203.0.113.10'), line('b', '203.0.113.99')], 'ok', 0),
+        ('other-exit', 'blocked', [line('a', '198.51.100.7'), line('b', '198.51.100.7')], 'attention', 1),
+        ('two-exits', 'blocked', [line('a', '203.0.113.10'), line('b', '198.51.100.7')], 'unverified', 2),
+        ('lookup-failed', 'blocked', [line('a', '203.0.113.10'), line('b', 'unknown')], 'unverified', 2),
+        ('family-differs', 'passed', [line('a', '2001:db8:1::1')], 'unverified', 2),
+        ('no-fields', 'passed', ['synthetic check'], 'setup_incomplete', 2),
+        ('no-expected', 'passed', ['a: PASS; IP=203.0.113.10'], 'setup_incomplete', 2),
+        ('entry-not-run', 'not-run', ['无法运行预检入口'], 'setup_incomplete', 2),
+    ]
+    now = datetime.now(timezone.utc).timestamp()
+    for name, result, lines, expected, code in cases:
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'sub/record.json')}
+            w = subprocess.run([str(APP), '--lab-record', result, str(now - 60)], input='\n'.join(lines),
+                               capture_output=True, text=True, timeout=10, env=env)
+            assert w.returncode == 0, (name, w)
+            raw = (Path(d) / 'sub/record.json').read_text()
+            for full in ('203.0.113.10', '203.0.113.99', '198.51.100.7', '2001:db8:1::1'):
+                assert full not in raw, (name, raw)  # only prefixes are stored on disk
+            r = subprocess.run([str(APP), 'status', '--json'], capture_output=True, text=True, timeout=10, env=env)
+            out = json.loads(r.stdout)
+            assert (r.returncode, out['status']) == (code, expected), (name, r.returncode, out, raw)
+    # an old record turns stale
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'record.json')}
+        subprocess.run([str(APP), '--lab-record', 'passed', str(now - 3 * 86400)], input=line('a', '203.0.113.10'),
+                       capture_output=True, text=True, timeout=10, env=env, check=True)
+        r = subprocess.run([str(APP), 'status', '--json'], capture_output=True, text=True, timeout=10, env=env)
+        assert (r.returncode, json.loads(r.stdout)['status']) == (2, 'stale'), r.stdout
+    print(f'PASS: precheck writes the status record, {len(cases) + 1} cases; only address prefixes stored on disk')
 
 def main():
     with ThreadingHTTPServer(('127.0.0.1', 0), Observer) as observer:
