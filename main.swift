@@ -176,7 +176,7 @@ func egressRecord(from result: Result, at now: Date) -> [String: Any] {
     return record
 }
 
-/// Best effort: a failed write leaves the previous record, which turns `stale` after a day.
+/// Best effort: if the write fails the old record is removed, so a stale `ok` cannot outlive a newer result.
 func saveEgressRecord(_ result: Result, at now: Date = Date()) {
     let url = statusRecordURL()
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -192,7 +192,8 @@ func saveEgressRecord(_ result: Result, at now: Date = Date()) {
     guard let data = try? JSONSerialization.data(withJSONObject: ["providers": providers], options: [.sortedKeys])
     else { return }
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? data.write(to: url, options: .atomic)
+    // If the new result cannot be written, do not leave an older `ok` standing: drop the record (→ setup_incomplete).
+    do { try data.write(to: url, options: .atomic) } catch { try? FileManager.default.removeItem(at: url) }
 }
 
 func runStatus() -> Never {
