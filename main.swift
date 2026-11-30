@@ -51,6 +51,10 @@ func addressPrefix(_ raw: String?) -> String? {
         var addr = in6_addr()
         guard inet_pton(AF_INET6, text, &addr) == 1 else { return nil }
         let b = withUnsafeBytes(of: &addr) { Array($0) }
+        // IPv4-mapped (::ffff:a.b.c.d) is an IPv4 exit: use its IPv4 prefix. Anything else in ::/48 (::, ::1, IPv4-compatible)
+        // is not a public exit address, so it is invalid rather than a prefix that would compare equal to all the others.
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff { return "\(b[12]).\(b[13]).\(b[14])" }
+        if b[0..<6].allSatisfy({ $0 == 0 }) { return nil }
         return (0..<3).map { String(format: "%x", Int(b[$0 * 2]) << 8 | Int(b[$0 * 2 + 1])) }.joined(separator: ":") + "::/48"
     }
     var parts = text.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
