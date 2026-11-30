@@ -84,7 +84,12 @@ func egressStatus(record data: Data?, now: Date) -> (json: [String: Any], code: 
     var picked: (json: [String: Any], code: Int32)?
     var each: [String: String] = [:]
     for (name, entry) in providers.sorted(by: { $0.key < $1.key }) {
-        let r = egressStatusOne(record: try? JSONSerialization.data(withJSONObject: entry), now: now)
+        // A damaged entry (not an object) is unreadable, not a crash: JSONSerialization raises an uncatchable
+        // exception for a non-container top level, so check before serializing.
+        let entryData = (entry as? [String: Any]).flatMap {
+            JSONSerialization.isValidJSONObject($0) ? try? JSONSerialization.data(withJSONObject: $0) : nil
+        } ?? Data("damaged".utf8)
+        let r = egressStatusOne(record: entryData, now: now)
         let status = r.json["status"] as! String
         each[name] = status
         if picked == nil || statusRank[status]! < statusRank[picked!.json["status"] as! String]! { picked = r }

@@ -72,13 +72,15 @@ def status_cases():
         ('no-time', {k: v for k, v in good.items() if k != 'checked_at'}, None, 'unverified', 2),
         ('future-time', with_(checked_at=iso(now + timedelta(hours=2))), None, 'unverified', 2),
         ('malformed', None, 'not-json', 'unverified', 2),
+        ('provider-entry-string', None, '{"providers": {"claude": "x"}}', 'unverified', 2),
+        ('provider-entry-null', None, '{"providers": {"claude": null}}', 'unverified', 2),
         ('wrong-type', with_(checks='5'), None, 'unverified', 2),
     ]
     for name, record, raw, expected, code in cases:
         rc, out, text = status(record, raw)
         assert (rc, out['status']) == (code, expected), (name, rc, out)
         assert out['schema'] == 1 and out['needs_cloud_check'] == (expected != 'ok'), (name, out)
-        assert set(out) == {'schema', 'status', 'checked_at', 'checks', 'successes', 'observed_prefix', 'recorded_prefix', 'needs_cloud_check'}, out
+        assert set(out) - {'providers'} == {'schema', 'status', 'checked_at', 'checks', 'successes', 'observed_prefix', 'recorded_prefix', 'needs_cloud_check'}, out
         # only the first three segments (IPv6: first 48 bits) may appear; the host part never does
         for full in ('203.0.113.10', '198.51.100.7', '2001:db8:1:2:3:4:5:6', '2001:db8:1::1'):
             assert full not in text, (name, text)
