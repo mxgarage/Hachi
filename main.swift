@@ -46,12 +46,17 @@ struct EgressRecord: Decodable {
 /// an IPv6 address. Returns nil when the text is neither. The full address never leaves this function.
 func addressPrefix(_ raw: String?) -> String? {
     guard var text = raw?.trimmingCharacters(in: .whitespaces), !text.isEmpty, text.count <= 64 else { return nil }
-    if let slash = text.firstIndex(of: "/") { text = String(text[..<slash]) }
+    if let slash = text.firstIndex(of: "/") {
+        // A mask wider than the compared prefix (e.g. /8) cannot be cut to /24 or /48 without inventing segments.
+        guard let bits = Int(text[text.index(after: slash)...]), bits >= (text.contains(":") ? 48 : 24),
+              bits <= (text.contains(":") ? 128 : 32) else { return nil }
+        text = String(text[..<slash])
+    }
     if text.contains(":") {
         var addr = in6_addr()
         guard inet_pton(AF_INET6, text, &addr) == 1 else { return nil }
         let b = withUnsafeBytes(of: &addr) { Array($0) }
-        // IPv4-mapped (::ffff:a.b.c.d) is an IPv4 exit: use its IPv4 prefix. Anything else in ::/48 (::, ::1, IPv4-compatible)
+        // An IPv4-mapped address (RFC 4291: ten zero bytes, two 0xff bytes, then the IPv4 address) is an IPv4 exit: use its IPv4 prefix. Anything else in ::/48 (::, ::1, IPv4-compatible)
         // is not a public exit address, so it is invalid rather than a prefix that would compare equal to all the others.
         if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff { return "\(b[12]).\(b[13]).\(b[14])" }
         if b[0..<6].allSatisfy({ $0 == 0 }) { return nil }
@@ -168,6 +173,12 @@ func egressRecord(from result: Result, at now: Date) -> [String: Any] {
 /// Best effort: a failed write leaves the previous record, which turns `stale` after a day.
 func saveEgressRecord(_ result: Result, at now: Date = Date()) {
     let url = statusRecordURL()
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // Read-modify-write under an exclusive lock, so two prechecks (two menu items, or the menu and `--check`)
+    // finishing together cannot drop each other's provider entry.
+    let lock = open(url.path + ".lock", O_CREAT | O_RDWR, 0o600)
+    if lock >= 0 { flock(lock, LOCK_EX) }
+    defer { if lock >= 0 { flock(lock, LOCK_UN); close(lock) } }
     // Keep the other providers' entries; a flat or unreadable old file is replaced.
     let old = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
     var providers = old?["providers"] as? [String: Any] ?? [:]

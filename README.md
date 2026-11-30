@@ -31,7 +31,11 @@ Limits, stated plainly:
 - “Read-only” and “no network request” describe the code (it only reads one local file); the tests check the output, not the absence of side effects.
 - Prefixes are compared at /24 (IPv4) and /48 (IPv6): a change of exit inside the same prefix still reads `ok`.
 - The `IP=` / `expected=` format is assumed from the walkthrough and screenshots; it has not been checked against a real `claude-safe` / `codex-safe`. Output in another format gives `setup_incomplete`, never `ok`.
-- `Hachi --check` and the menu-bar precheck now write this record file (they change no network setting). `--lab-record` is a test-only hook that writes the same file from synthetic output on stdin.
+- `Hachi --check` and the menu-bar precheck now write this record file (they change no network setting); writes are serialized with a lock file. `--lab-record` is a test-only hook in the same binary that writes the same file from synthetic output on stdin. The tests go through that hook, so they cover parsing, writing and evaluation, not the menu-bar or `--check` call sites.
+- The record is a local hint, not evidence: any local process can write it (or point `HACHI_STATUS_RECORD` elsewhere).
+- `ok` means every provider that has been checked was ok at its last precheck, within 24 hours. A provider that was never checked is not listed and does not count.
+- The `expected=` value comes from the same precheck output as `IP=`, so the comparison checks that output for consistency; it is not an independent second source.
+- A recorded value with a mask wider than /24 (IPv4) or /48 (IPv6) is rejected rather than cut down.
 
 ## Release gate (not met)
 

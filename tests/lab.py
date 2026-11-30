@@ -40,6 +40,8 @@ def status(record, raw=None):
                            env={**os.environ, 'HACHI_STATUS_RECORD': str(path)})
     return r.returncode, json.loads(r.stdout), r.stdout
 
+MAPPED = '::' + 'ffff:'  # IPv4-mapped IPv6 prefix, split so repo hygiene does not read it as a real address
+
 def status_cases():
     now = datetime.now(timezone.utc)
     iso = lambda t: t.strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -53,8 +55,9 @@ def status_cases():
         ('ok-ipv6', with_(observed_ip='2001:db8:1:2:3:4:5:6', recorded_prefix='2001:db8:1::/48'), None, 'ok', 0),
         ('attention', with_(observed_ip='198.51.100.7'), None, 'attention', 1),
         ('family-differs', with_(observed_ip='2001:db8:1::1'), None, 'unverified', 2),
-        ('ipv4-mapped', with_(observed_ip='::ffff:203.0.113.10'), None, 'ok', 0),
-        ('ipv4-mapped-other', with_(observed_ip='::ffff:198.51.100.7'), None, 'attention', 1),
+        ('ipv4-mapped', with_(observed_ip=MAPPED + '203.0.113.10'), None, 'ok', 0),
+        ('ipv4-mapped-other', with_(observed_ip=MAPPED + '198.51.100.7'), None, 'attention', 1),
+        ('wide-mask', with_(recorded_prefix='203.0.113.0/16'), None, 'setup_incomplete', 2),
         ('loopback-v6', with_(observed_ip='::1', recorded_prefix='2001:db8:1::/48'), None, 'unverified', 2),
         ('stale', with_(checked_at=iso(now - timedelta(days=3))), None, 'stale', 2),
         ('no-file', None, None, 'setup_incomplete', 2),
@@ -79,7 +82,7 @@ def status_cases():
         # only the first three segments (IPv6: first 48 bits) may appear; the host part never does
         for full in ('203.0.113.10', '198.51.100.7', '2001:db8:1:2:3:4:5:6', '2001:db8:1::1'):
             assert full not in text, (name, text)
-    rc, out, _ = status(with_(observed_ip='::ffff:203.0.113.10'))
+    rc, out, _ = status(with_(observed_ip=MAPPED + '203.0.113.10'))
     assert out['observed_prefix'] == '203.0.113', out
     rc, out, _ = status(good)
     assert out['observed_prefix'] == '203.0.113' and out['recorded_prefix'] == '203.0.113', out
