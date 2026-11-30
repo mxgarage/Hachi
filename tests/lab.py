@@ -58,6 +58,8 @@ def status_cases():
         ('ipv4-mapped', with_(observed_ip=MAPPED + '203.0.113.10'), None, 'ok', 0),
         ('ipv4-mapped-other', with_(observed_ip=MAPPED + '198.51.100.7'), None, 'attention', 1),
         ('wide-mask', with_(recorded_prefix='203.0.113.0/16'), None, 'setup_incomplete', 2),
+        ('mapped-wide-mask', with_(recorded_prefix=MAPPED + '203.0.113.0/112'), None, 'setup_incomplete', 2),
+        ('mapped-mask-24', with_(recorded_prefix=MAPPED + '203.0.113.0/120'), None, 'ok', 0),
         ('loopback-v6', with_(observed_ip='::1', recorded_prefix='2001:db8:1::/48'), None, 'unverified', 2),
         ('stale', with_(checked_at=iso(now - timedelta(days=3))), None, 'stale', 2),
         ('no-file', None, None, 'setup_incomplete', 2),
@@ -133,6 +135,26 @@ def record_cases():
     w = subprocess.run([str(APP), '--lab-record', 'passed', str(now), 'claude'], input=line('a', '203.0.113.10'),
                        capture_output=True, text=True, timeout=10, env=env)
     assert w.returncode == 2, w
+    # a non-finite timestamp is rejected
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'record.json')}
+        w = subprocess.run([str(APP), '--lab-record', 'passed', 'nan', 'claude'], input=line('a', '203.0.113.10'),
+                           capture_output=True, text=True, timeout=10, env=env)
+        assert w.returncode == 2 and not (Path(d) / 'record.json').exists(), w
+    # an old flat record is replaced by the per-provider form; concurrent writes keep both providers (lock file)
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / 'record.json'
+        path.write_text(json.dumps({'checked_at': '2026-01-01T00:00:00Z', 'checks': 1, 'successes': 1,
+                                    'observed_ip': '203.0.113.10', 'recorded_prefix': '203.0.113'}))
+        env = {**os.environ, 'HACHI_STATUS_RECORD': str(path)}
+        procs = [subprocess.Popen([str(APP), '--lab-record', 'passed', str(now - 60), p], stdin=subprocess.PIPE,
+                                  text=True, env=env) for p in ('claude', 'codex') * 10]
+        for proc in procs:
+            proc.communicate(line('a', '203.0.113.10'), timeout=20)
+            assert proc.returncode == 0
+        assert set(json.loads(path.read_text())) == {'providers'}, path.read_text()
+        r = subprocess.run([str(APP), 'status', '--json'], capture_output=True, text=True, timeout=10, env=env)
+        assert json.loads(r.stdout)['providers'] == {'claude': 'ok', 'codex': 'ok'}, r.stdout
     # an old record turns stale
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, 'HACHI_STATUS_RECORD': str(Path(d) / 'record.json')}

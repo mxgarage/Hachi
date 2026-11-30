@@ -47,10 +47,12 @@ struct EgressRecord: Decodable {
 /// an IPv6 address. Returns nil when the text is neither. The full address never leaves this function.
 func addressPrefix(_ raw: String?) -> String? {
     guard var text = raw?.trimmingCharacters(in: .whitespaces), !text.isEmpty, text.count <= 64 else { return nil }
+    var maskBits: Int?
     if let slash = text.firstIndex(of: "/") {
         // A mask wider than the compared prefix (e.g. /8) cannot be cut to /24 or /48 without inventing segments.
         guard let bits = Int(text[text.index(after: slash)...]), bits >= (text.contains(":") ? 48 : 24),
               bits <= (text.contains(":") ? 128 : 32) else { return nil }
+        maskBits = bits
         text = String(text[..<slash])
     }
     if text.contains(":") {
@@ -59,11 +61,14 @@ func addressPrefix(_ raw: String?) -> String? {
         let b = withUnsafeBytes(of: &addr) { Array($0) }
         // An IPv4-mapped address (RFC 4291: ten zero bytes, two 0xff bytes, then the IPv4 address) is an IPv4 exit: use its IPv4 prefix. Anything else in ::/48 (::, ::1, IPv4-compatible)
         // is not a public exit address, so it is invalid rather than a prefix that would compare equal to all the others.
-        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff { return "\(b[12]).\(b[13]).\(b[14])" }
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
+            if let bits = maskBits, bits - 96 < 24 { return nil }  // the mask applies to the IPv4 part: same /24 rule
+            return "\(b[12]).\(b[13]).\(b[14])"
+        }
         if b[0..<6].allSatisfy({ $0 == 0 }) { return nil }
         return (0..<3).map { String(format: "%x", Int(b[$0 * 2]) << 8 | Int(b[$0 * 2 + 1])) }.joined(separator: ":") + "::/48"
     }
-    var parts = text.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    let parts = text.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
     guard parts.count == 3 || parts.count == 4 else { return nil }
     // Validate every segment that is present (including a fourth one) before cutting to three.
     let nums = parts.map { $0.count <= 3 && $0.allSatisfy { $0.isASCII && $0.isNumber } ? Int($0) : nil }
@@ -630,7 +635,7 @@ if !args.isEmpty {
     if args == ["status", "--json"] { runStatus() }
     if args == ["--help"] || args == ["status", "--help"] || args == ["status"] { print(statusHelp); exit(args == ["status"] ? 2 : 0) }
     if args.count == 4, args[0] == "--lab-record", ["passed", "blocked", "not-run"].contains(args[1]),
-       let seconds = Double(args[2]), ["claude", "codex"].contains(args[3]) {
+       let seconds = Double(args[2]), seconds.isFinite, ["claude", "codex"].contains(args[3]) {
         // Only into an explicitly named file: the hook must never write the user's real record.
         guard ProcessInfo.processInfo.environment["HACHI_STATUS_RECORD"] != nil else { exit(2) }
         // Test hook: synthetic precheck output on stdin → the record file a real check would write.
