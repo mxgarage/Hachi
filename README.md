@@ -23,6 +23,22 @@ The pixel comparison of the screenshots with [`tests/ux-baseline/`](tests/ux-bas
 
 The test harness starts a real HTTP observer on loopback. It never runs an official provider client, reads a provider credential or sends traffic off-device. `tests/check.py` is an optional manual preflight smoke test for machines with the two local adapters, not part of acceptance or CI. Neither test represents a provider risk or ban outcome.
 
+## `Hachi status --json`
+
+`ok` only means the last precheck (within 24 hours) was consistent with itself at /24 or /48. It does not show the current exit, and it says nothing about account or platform eligibility; do not treat it as a go-ahead signal.
+
+Read-only: prints one JSON document (`schema`, `status`, `checked_at`, `checks`, `successes`, `observed_prefix`, `recorded_prefix`, `needs_cloud_check`) and changes no setting, makes no network request and sends nothing. `status` is `ok`, `attention`, `unverified`, `setup_incomplete` or `stale`; addresses are cut to the first three segments (IPv6: first 48 bits). Exit code 0 = ok, 1 = attention, 2 = cannot confirm or setup incomplete (anything unreliable is never `ok`). It reads a local record file (`~/Library/Application Support/Hachi/egress-record.json`, or the path in `HACHI_STATUS_RECORD`). Each menu-bar precheck (and `Hachi --check`) updates that provider's entry in the file, prefixes only, and the overall `status` is the most urgent one across providers (`attention` first, so `ok` needs every checked provider to be ok; `providers` lists each). Within one precheck, every output line with an `IP=` field is one check, and its `expected=` value is the recorded prefix. If the precheck output has no such fields, the entry could not run, or there is no record yet, it reports `setup_incomplete`; IPv4 against IPv6 is `unverified`, not `attention`.
+
+Limits, stated plainly:
+- “Read-only” and “no network request” describe the code (it only reads one local file); the tests check the output, not the absence of side effects.
+- Prefixes are compared at /24 (IPv4) and /48 (IPv6): a change of exit inside the same prefix still reads `ok`.
+- The `IP=` / `expected=` format is assumed from the walkthrough and screenshots; it has not been checked against a real `claude-safe` / `codex-safe`. Output in another format gives `setup_incomplete`, never `ok`.
+- `Hachi --check` and the menu-bar precheck now write this record file (they change no network setting); writes are serialized with a lock file. `--lab-record` is a test-only hook in the same binary that writes synthetic output from stdin, and only when `HACHI_STATUS_RECORD` names the file (otherwise it exits 2), so it never writes the user's real record. The tests go through that hook, so they cover parsing, writing and evaluation, not the menu-bar or `--check` call sites.
+- The record is a local hint, not evidence: any local process can write it (or point `HACHI_STATUS_RECORD` elsewhere).
+- `ok` means every provider that has been checked was ok at its last precheck, within 24 hours. A provider that was never checked is not listed and does not count.
+- The `expected=` value comes from the same precheck output as `IP=`, so the comparison checks that output for consistency; it is not an independent second source.
+- A recorded value with a mask wider than /24 (IPv4) or /48 (IPv6) is rejected rather than cut down.
+
 ## Release gate (not met)
 
 - Require at least 95% successful end-to-end operations in each declared workflow (desktop, CLI, browser authorization, MCP where supported), on a preregistered held-out scenario matrix spanning supported OS/architectures. Record counts, environments, repeated seeds, timing and uncertainty. Do not pool easy scenarios to hide a failing workflow.

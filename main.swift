@@ -22,6 +22,191 @@ func labProbe(_ rawURL: String, expected: String) -> String? {
     } catch { return "unknown" }
 }
 
+// MARK: hachi status --json (read-only; reads a local record file, never touches network or system settings)
+let statusHelp = """
+用法：Hachi status --json
+只读，不修改任何设置：不改网络、路由、DNS、代理、防火墙或系统设置，不联网，不发送任何数据。
+在标准输出打印一份 JSON：schema, status, checked_at, checks, successes, observed_prefix, recorded_prefix, needs_cloud_check。
+status：ok / attention / unverified / setup_incomplete / stale。地址只保留前三段（IPv6 为前 48 位）。
+退出码：0 正常，1 需要留意，2 无法确认或未完成设置。
+ok 只表示 24 小时内最近一次预检自身前后一致（比到前三段 / 前 48 位），不代表当前出口，也不代表账号或平台资格。
+记录文件：~/Library/Application Support/Hachi/egress-record.json，可用环境变量 HACHI_STATUS_RECORD 指向别的文件。
+"""
+let statusStaleAfter: TimeInterval = 24 * 3600
+let statusClockSkew: TimeInterval = 300
+
+struct EgressRecord: Decodable {
+    let checked_at: String?
+    let checks: Int?
+    let successes: Int?
+    let observed_ip: String?
+    let recorded_prefix: String?
+}
+
+/// First three dotted segments of an IPv4 address (also accepts "a.b.c", "a.b.c.d", "a.b.c.d/n"), or the first 48 bits of
+/// an IPv6 address. Returns nil when the text is neither. The full address never leaves this function.
+func addressPrefix(_ raw: String?) -> String? {
+    guard var text = raw?.trimmingCharacters(in: .whitespaces), !text.isEmpty, text.count <= 64 else { return nil }
+    var maskBits: Int?
+    if let slash = text.firstIndex(of: "/") {
+        // A mask wider than the compared prefix (e.g. /8) cannot be cut to /24 or /48 without inventing segments.
+        guard let bits = Int(text[text.index(after: slash)...]), bits >= (text.contains(":") ? 48 : 24),
+              bits <= (text.contains(":") ? 128 : 32) else { return nil }
+        maskBits = bits
+        text = String(text[..<slash])
+    }
+    if text.contains(":") {
+        var addr = in6_addr()
+        guard inet_pton(AF_INET6, text, &addr) == 1 else { return nil }
+        let b = withUnsafeBytes(of: &addr) { Array($0) }
+        // An IPv4-mapped address (RFC 4291: ten zero bytes, two 0xff bytes, then the IPv4 address) is an IPv4 exit: use its IPv4 prefix. Anything else in ::/48 (::, ::1, IPv4-compatible)
+        // is not a public exit address, so it is invalid rather than a prefix that would compare equal to all the others.
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
+            if let bits = maskBits, bits - 96 < 24 { return nil }  // the mask applies to the IPv4 part: same /24 rule
+            return "\(b[12]).\(b[13]).\(b[14])"
+        }
+        if b[0..<6].allSatisfy({ $0 == 0 }) { return nil }
+        return (0..<3).map { String(format: "%x", Int(b[$0 * 2]) << 8 | Int(b[$0 * 2 + 1])) }.joined(separator: ":") + "::/48"
+    }
+    let parts = text.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count == 3 || parts.count == 4 else { return nil }
+    // Validate every segment that is present (including a fourth one) before cutting to three.
+    let nums = parts.map { $0.count <= 3 && $0.allSatisfy { $0.isASCII && $0.isNumber } ? Int($0) : nil }
+    guard nums.allSatisfy({ $0 != nil && $0! <= 255 }) else { return nil }
+    return nums.prefix(3).map { String($0!) }.joined(separator: ".")
+}
+
+/// Pure evaluation: "cannot confirm" wins, so `ok` is only returned when every input is present, valid, fresh,
+/// stable (every check succeeded) and the observed prefix equals the recorded one.
+/// The record file keeps one entry per provider (`{"providers": {"claude": {...}, "codex": {...}}}`), so checking one
+/// provider never overwrites another's result. Overall status is the most urgent one: attention, then cannot confirm
+/// (unverified, stale, setup_incomplete), then ok, so `ok` needs every recorded provider to be ok.
+/// A flat single record (no `providers` key) is still read as one entry.
+let statusRank = ["attention": 0, "unverified": 1, "stale": 2, "setup_incomplete": 3, "ok": 4]
+
+func egressStatus(record data: Data?, now: Date) -> (json: [String: Any], code: Int32) {
+    guard let data = data, let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let providers = top["providers"] as? [String: Any] else { return egressStatusOne(record: data, now: now) }
+    var picked: (json: [String: Any], code: Int32)?
+    var each: [String: String] = [:]
+    for (name, entry) in providers.sorted(by: { $0.key < $1.key }) {
+        // A damaged entry (not an object) is unreadable, not a crash: JSONSerialization raises an uncatchable
+        // exception for a non-container top level, so check before serializing.
+        let entryData = (entry as? [String: Any]).flatMap {
+            JSONSerialization.isValidJSONObject($0) ? try? JSONSerialization.data(withJSONObject: $0) : nil
+        } ?? Data("damaged".utf8)
+        let r = egressStatusOne(record: entryData, now: now)
+        let status = r.json["status"] as! String
+        each[name] = status
+        if picked == nil || statusRank[status]! < statusRank[picked!.json["status"] as! String]! { picked = r }
+    }
+    var result = picked ?? egressStatusOne(record: nil, now: now)
+    result.json["providers"] = each
+    return result
+}
+
+func egressStatusOne(record data: Data?, now: Date) -> (json: [String: Any], code: Int32) {
+    var status = "unverified"
+    var checkedAt: Date?
+    var checks: Int?, successes: Int?
+    var observed: String?, recorded: String?
+    if let data = data {
+        if let r = try? JSONDecoder().decode(EgressRecord.self, from: data) {
+            recorded = addressPrefix(r.recorded_prefix)
+            observed = addressPrefix(r.observed_ip)
+            if let c = r.checks, let s = r.successes, c >= 0, s >= 0, s <= c { checks = c; successes = s }
+            let f = ISO8601DateFormatter()
+            checkedAt = r.checked_at.flatMap { f.date(from: $0) }
+            if recorded == nil { status = "setup_incomplete" }
+            else if observed == nil || checks == nil || checks == 0 || checkedAt == nil
+                        || checkedAt!.timeIntervalSince(now) > statusClockSkew || successes != checks { status = "unverified" }
+            else if now.timeIntervalSince(checkedAt!) > statusStaleAfter { status = "stale" }
+            // IPv4 vs IPv6 cannot be compared (same rule as the probe's family_differs): cannot confirm, not "attention".
+            else if observed!.contains(":") != recorded!.contains(":") { status = "unverified" }
+            else { status = observed == recorded ? "ok" : "attention" }
+        }
+    } else { status = "setup_incomplete" }
+    let f = ISO8601DateFormatter(); f.timeZone = TimeZone(identifier: "UTC")!
+    let json: [String: Any] = [
+        "schema": 1, "status": status,
+        "checked_at": checkedAt.map { f.string(from: $0) } as Any? ?? NSNull(),
+        "checks": checks as Any? ?? NSNull(), "successes": successes as Any? ?? NSNull(),
+        "observed_prefix": observed as Any? ?? NSNull(), "recorded_prefix": recorded as Any? ?? NSNull(),
+        "needs_cloud_check": status != "ok",
+    ]
+    return (json, status == "ok" ? 0 : status == "attention" ? 1 : 2)
+}
+
+func statusRecordURL() -> URL {
+    ProcessInfo.processInfo.environment["HACHI_STATUS_RECORD"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Hachi/egress-record.json")
+}
+
+/// Value of `name=` in one line of precheck output (fields are separated by spaces or semicolons).
+func outputField(_ name: String, in line: Substring) -> String? {
+    for token in line.split(whereSeparator: { $0 == " " || $0 == ";" || $0 == "\t" }) where token.hasPrefix(name + "=") {
+        return String(token.dropFirst(name.count + 1))
+    }
+    return nil
+}
+
+/// Turn one precheck's output into the record `status --json` reads. Only prefixes are stored, never full addresses.
+/// Each output line with an `IP=` field is one check; it succeeds when that field and its `expected=` are valid addresses. Hachi compares
+/// the address with `expected=` itself, so a mismatch shows as `attention`, not as a failed check. Output without
+/// these fields (the real entry's format is not in this repo) gives checks = 0, which never evaluates to `ok`.
+func egressRecord(from result: Result, at now: Date) -> [String: Any] {
+    var checks = 0
+    var observed = Set<String>(), expected = Set<String>()
+    var successes = 0
+    for line in result.evidence.split(separator: "\n") {
+        guard let ip = outputField("IP", in: line) else { continue }
+        checks += 1
+        // A check only counts when both its observed and its expected address are valid: one good line must not
+        // supply the expectation for another.
+        let seen = addressPrefix(ip), wanted = addressPrefix(outputField("expected", in: line))
+        if let seen = seen { observed.insert(seen) }
+        if let wanted = wanted { expected.insert(wanted) }
+        if seen != nil && wanted != nil { successes += 1 }
+    }
+    if !result.entryRan { checks = 0; successes = 0; observed = []; expected = [] }
+    // The entry failed for some other reason (route, TLS, DNS...) while the addresses agree: that is not a confirmed
+    // exit, so never let it read ok. An address mismatch under a failed precheck still shows as attention.
+    if result.status != "passed" && observed.count == 1 && observed == expected { successes = 0 }
+    let f = ISO8601DateFormatter(); f.timeZone = TimeZone(identifier: "UTC")!
+    var record: [String: Any] = ["checked_at": f.string(from: now), "checks": checks, "successes": successes]
+    // Several different addresses (or expectations) in one precheck are not one answer: leave the field out → unverified.
+    if observed.count == 1 { record["observed_ip"] = observed.first! }
+    if expected.count == 1 { record["recorded_prefix"] = expected.first! }
+    return record
+}
+
+/// Best effort: if the write fails the old record is removed, so a stale `ok` cannot outlive a newer result.
+func saveEgressRecord(_ result: Result, at now: Date = Date()) {
+    let url = statusRecordURL()
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // Read-modify-write under an exclusive lock, so two prechecks (two menu items, or the menu and `--check`)
+    // finishing together cannot drop each other's provider entry.
+    let lock = open(url.path + ".lock", O_CREAT | O_RDWR, 0o600)
+    if lock >= 0 { flock(lock, LOCK_EX) }
+    defer { if lock >= 0 { flock(lock, LOCK_UN); close(lock) } }
+    // Keep the other providers' entries; a flat or unreadable old file is replaced.
+    let old = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    var providers = old?["providers"] as? [String: Any] ?? [:]
+    providers[result.provider] = egressRecord(from: result, at: now)
+    guard let data = try? JSONSerialization.data(withJSONObject: ["providers": providers], options: [.sortedKeys])
+    else { return }
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // If the new result cannot be written, do not leave an older `ok` standing: drop the record (→ setup_incomplete).
+    do { try data.write(to: url, options: .atomic) } catch { try? FileManager.default.removeItem(at: url) }
+}
+
+func runStatus() -> Never {
+    let (json, code) = egressStatus(record: try? Data(contentsOf: statusRecordURL()), now: Date())
+    let out = (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data("{}".utf8)
+    print(String(decoding: out, as: UTF8.self)); exit(code)
+}
+
 private let wagPeriod: TimeInterval = 0.9
 private let frameInterval: TimeInterval = 1.0 / 30
 private let maximumWagAngle = 16
@@ -435,6 +620,7 @@ final class MenuAgent: NSObject, NSApplicationDelegate {
         item.button?.toolTip = setChecking(sender, true)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = check(provider)
+            saveEgressRecord(result)
             DispatchQueue.main.async {
                 self.item.button?.toolTip = setChecking(sender, false)
                 NSApp.activate(ignoringOtherApps: true)
@@ -446,6 +632,18 @@ final class MenuAgent: NSObject, NSApplicationDelegate {
 
 let args = Array(CommandLine.arguments.dropFirst())
 if !args.isEmpty {
+    if args == ["status", "--json"] { runStatus() }
+    if args == ["--help"] || args == ["status", "--help"] || args == ["status"] { print(statusHelp); exit(args == ["status"] ? 2 : 0) }
+    if args.count == 4, args[0] == "--lab-record", ["passed", "blocked", "not-run"].contains(args[1]),
+       let seconds = Double(args[2]), seconds.isFinite, ["claude", "codex"].contains(args[3]) {
+        // Only into an explicitly named file: the hook must never write the user's real record.
+        guard ProcessInfo.processInfo.environment["HACHI_STATUS_RECORD"] != nil else { exit(2) }
+        // Test hook: synthetic precheck output on stdin → the record file a real check would write.
+        let evidence = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+        saveEgressRecord(Result(provider: args[3], status: args[1] == "passed" ? "passed" : "blocked", evidence: evidence,
+                                entryRan: args[1] != "not-run"), at: Date(timeIntervalSince1970: seconds))
+        exit(0)
+    }
     if args.count == 3, args[0] == "--lab-probe" {
         guard let status = labProbe(args[1], expected: args[2]) else { exit(2) }
         let data = try JSONEncoder().encode(["status": status, "mode": "synthetic_probe_only"])
@@ -466,7 +664,7 @@ if !args.isEmpty {
         try renderUI(into: URL(fileURLWithPath: args[1])); exit(0)
     }
     guard args.count == 2, args[0] == "--check", ["claude", "codex"].contains(args[1]) else { exit(2) }
-    let result = check(args[1]); let data = try JSONEncoder().encode(result)
+    let result = check(args[1]); saveEgressRecord(result); let data = try JSONEncoder().encode(result)
     print(String(decoding: data, as: UTF8.self)); exit(0)
 }
 let app = NSApplication.shared
