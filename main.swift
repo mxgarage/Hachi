@@ -29,6 +29,7 @@ let statusHelp = """
 在标准输出打印一份 JSON：schema, status, checked_at, checks, successes, observed_prefix, recorded_prefix, needs_cloud_check。
 status：ok / attention / unverified / setup_incomplete / stale。地址只保留前三段（IPv6 为前 48 位）。
 退出码：0 正常，1 需要留意，2 无法确认或未完成设置。
+ok 只表示 24 小时内最近一次预检自身前后一致（比到前三段 / 前 48 位），不代表当前出口，也不代表账号或平台资格。
 记录文件：~/Library/Application Support/Hachi/egress-record.json，可用环境变量 HACHI_STATUS_RECORD 指向别的文件。
 """
 let statusStaleAfter: TimeInterval = 24 * 3600

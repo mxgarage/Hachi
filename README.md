@@ -25,6 +25,8 @@ The test harness starts a real HTTP observer on loopback. It never runs an offic
 
 ## `Hachi status --json`
 
+`ok` only means the last precheck (within 24 hours) was consistent with itself at /24 or /48. It does not show the current exit, and it says nothing about account or platform eligibility; do not treat it as a go-ahead signal.
+
 Read-only: prints one JSON document (`schema`, `status`, `checked_at`, `checks`, `successes`, `observed_prefix`, `recorded_prefix`, `needs_cloud_check`) and changes no setting, makes no network request and sends nothing. `status` is `ok`, `attention`, `unverified`, `setup_incomplete` or `stale`; addresses are cut to the first three segments (IPv6: first 48 bits). Exit code 0 = ok, 1 = attention, 2 = cannot confirm or setup incomplete (anything unreliable is never `ok`). It reads a local record file (`~/Library/Application Support/Hachi/egress-record.json`, or the path in `HACHI_STATUS_RECORD`). Each menu-bar precheck (and `Hachi --check`) updates that provider's entry in the file, prefixes only, and the overall `status` is the most urgent one across providers (`attention` first, so `ok` needs every checked provider to be ok; `providers` lists each). Within one precheck, every output line with an `IP=` field is one check, and its `expected=` value is the recorded prefix. If the precheck output has no such fields, the entry could not run, or there is no record yet, it reports `setup_incomplete`; IPv4 against IPv6 is `unverified`, not `attention`.
 
 Limits, stated plainly:
